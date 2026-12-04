@@ -147,22 +147,36 @@
   }
 
   /**
-   * 支援透過專屬網址 Hash（#gas=...&token=...）自動綁定，不經過伺服器且寫入本機後立即清除網址列參數
+   * 支援透過專屬網址參數（?id=...&t=... 或 #gas=...&token=...）自動綁定，寫入本機後清除網址列參數
    */
   function applyHashConfig() {
-    if (!location.hash || location.hash.length < 2) return;
     try {
-      const params = new URLSearchParams(location.hash.slice(1));
-      const gas = (params.get('gas') || '').trim();
-      const token = (params.get('token') || '').trim();
-      if (gas && gas.startsWith('https://script.google.com/')) {
-        state.settings.gasUrl = gas;
-        if (token) state.settings.token = token;
-        saveSettingsToStorage();
-        if (history && typeof history.replaceState === 'function') {
-          history.replaceState(null, '', location.pathname + location.search);
+      const sources = [];
+      if (location.search && location.search.length > 1) {
+        sources.push(new URLSearchParams(location.search.slice(1)));
+      }
+      if (location.hash && location.hash.length > 1) {
+        sources.push(new URLSearchParams(location.hash.slice(1)));
+      }
+
+      for (const params of sources) {
+        const deployId = (params.get('id') || '').trim();
+        let gas = (params.get('gas') || '').trim();
+        if (!gas && deployId && /^[A-Za-z0-9_-]{20,}$/.test(deployId)) {
+          gas = `https://script.google.com/macros/s/${deployId}/exec`;
         }
-        setTimeout(() => showToast('已自動完成 Google Sheet 綁定！', 'success'), 500);
+        const token = (params.get('t') || params.get('token') || '').trim();
+
+        if (gas && gas.startsWith('https://script.google.com/')) {
+          state.settings.gasUrl = gas;
+          if (token) state.settings.token = token;
+          saveSettingsToStorage();
+          if (history && typeof history.replaceState === 'function') {
+            history.replaceState(null, '', location.pathname);
+          }
+          setTimeout(() => showToast('已自動完成 Google Sheet 綁定！', 'success'), 500);
+          return;
+        }
       }
     } catch (_) {}
   }
