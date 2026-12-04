@@ -7,7 +7,7 @@
     VENDORS: 'inv_scanner_vendors_v1'
   };
 
-  // 內建 Google Apps Script 連線端點（不含任何密碼或 Gemini API Key，存取仍受後端密碼保護）
+  // 內建 Google Apps Script 連線端點（不含任何密碼或 Gemini API Key，存取受後端密碼保護）
   const DEFAULT_GAS_URL =
     'https://script.google.com/macros/s/AKfycbwuPiBsaYpPiE5tPsdNoHuUC41AFidWaz3jdGzK_XVVYK5z9n-f_CzVhXXj7Und5_Re/exec';
 
@@ -34,18 +34,37 @@
 
   // ===== State =====
   const state = {
-    mode: 'qr', // 'qr' | 'ocr'
-    autoSubmit: false,
+    mode: 'auto', // 'auto' (QR + 實時 AI) | 'qr' (純 QR 極速)
+    autoSubmit: true, // 預設開啟實時連掃！掃到即亮綠框並寫入
     facingMode: 'environment',
     torchOn: false,
     stream: null,
     scanningPaused: false,
-    scanTimer: null,
+    qrTimer: null,
+    motionTimer: null,
     barcodeDetector: null,
-    lastScannedKey: '',
-    lastScannedAt: 0,
-    cachedRightQr: null, // { raw, at }
-    awaitingRightQrFor: null, // invoice object when user taps "補掃右碼"
+
+    // QR 去重與雙碼合併狀態
+    seenQrNumbers: new Set(),
+    lastQrSeenAt: 0,
+    cachedRightQr: null,
+    awaitingRightQrFor: null,
+
+    // 實時 AI 穩定度與場景去重狀態
+    aiInFlight: false,
+    lastAiCompletedAt: 0,
+    prevSceneSig: null,
+    lastEvaluatedScene: null,
+    stableTicks: 0,
+
+    // 綠框完成鎖定狀態（直到移開鏡頭才解鎖掃下一張）
+    doneState: {
+      active: false,
+      lockedAt: 0,
+      kind: '', // 'qr' | 'ai'
+      sceneSig: null
+    },
+
     currentDraft: null,
     settings: loadSettings(),
     vendors: loadVendors(),
@@ -75,9 +94,15 @@
     settingsBtn: $('settingsBtn'),
 
     reticleBox: $('reticleBox'),
+    analyzingPill: $('analyzingPill'),
+    doneCard: $('doneCard'),
+    doneTitle: $('doneTitle'),
+    doneDetail: $('doneDetail'),
+    doneNext: $('doneNext'),
     scanHint: $('scanHint'),
+
+    modeAutoBtn: $('modeAutoBtn'),
     modeQrBtn: $('modeQrBtn'),
-    modeOcrBtn: $('modeOcrBtn'),
     autoSubmitBtn: $('autoSubmitBtn'),
     autoSubmitLabel: $('autoSubmitLabel'),
     shutterBtn: $('shutterBtn'),
@@ -139,6 +164,12 @@
     pinSubmitBtn: $('pinSubmitBtn')
   };
 
+  // Offscreen tiny canvas for 48x48 real-time motion/scene fingerprinting
+  const motionCanvas = document.createElement('canvas');
+  motionCanvas.width = 48;
+  motionCanvas.height = 48;
+  const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+
   // ===== Init =====
   function init() {
     applyHashConfig();
@@ -147,12 +178,18 @@
     bindEvents();
     updateConnectionUI();
     updatePendingBadge();
+    updateModeHint();
     registerServiceWorker();
 
-    // Auto-start camera on load
+    // 預載本機曾掃過的發票號碼防重
+    state.history.forEach((h) => {
+      if (h.data && h.data.invoiceNumber && h.status === 'synced') {
+        state.seenQrNumbers.add(h.data.invoiceNumber);
+      }
+    });
+
     startCamera();
 
-    // 若尚未輸入密碼，自動跳出 4 碼解鎖畫面；已有密碼則自動背景連線
     if (state.settings.gasUrl && !state.settings.token) {
       openPinSheet();
     } else if (state.settings.gasUrl) {
@@ -160,9 +197,6 @@
     }
   }
 
-  /**
-   * 支援透過專屬網址參數（?id=...&t=... 或 #gas=...&token=...）自動綁定，寫入本機後清除網址列參數
-   */
   function applyHashConfig() {
     try {
       const sources = [];
@@ -253,7 +287,6 @@
   }
 
   function saveHistory() {
-    // Keep most recent 100 entries locally
     if (state.history.length > 100) {
       state.history = state.history.slice(0, 100);
     }
@@ -265,7 +298,7 @@
   let audioCtx = null;
   function playFeedback(type) {
     if (navigator.vibrate) {
-      navigator.vibrate(type === 'error' ? [50, 40, 50] : 40);
+      navigator.vibrate(type === 'error' ? [50, 40, 50] : [35, 30, 55]);
     }
     if (!state.settings.sound) return;
 
@@ -275,16 +308,23 @@
       if (!audioCtx) audioCtx = new AudioContextClass();
       if (audioCtx.state === 'suspended') audioCtx.resume();
 
+      const now = audioCtx.currentTime;
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
       osc.type = 'sine';
-      osc.frequency.value = type === 'error' ? 320 : 1046.5;
-      gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.14);
+      if (type === 'error') {
+        osc.frequency.setValueAtTime(320, now);
+      } else {
+        // 清脆雙音提示「好了！」
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1318.5, now + 0.07);
+      }
+      gain.gain.setValueAtTime(0.14, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
       osc.connect(gain);
       gain.connect(audioCtx.destination);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.15);
+      osc.start(now);
+      osc.stop(now + 0.19);
     } catch (_) {}
   }
 
@@ -296,7 +336,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.toast.classList.remove('show');
-    }, 3000);
+    }, 2600);
   }
 
   function setLoading(visible, text) {
@@ -304,7 +344,48 @@
     el.loadingOverlay.classList.toggle('hidden', !visible);
   }
 
-  // ===== Camera Control =====
+  // ===== Green Frame Done Lock UI =====
+  function lockGreenDone(title, detail, nextHint, kind) {
+    const sig = computeSceneSignature();
+    state.doneState = {
+      active: true,
+      lockedAt: Date.now(),
+      kind: kind || 'ai',
+      sceneSig: sig
+    };
+    state.stableTicks = 0;
+
+    el.reticleBox.classList.remove('state-analyzing');
+    el.analyzingPill.classList.add('hidden');
+
+    el.doneTitle.textContent = title || '這張好了！';
+    el.doneDetail.textContent = detail || '';
+    el.doneNext.textContent = nextHint || '請移向下一張發票 →';
+    el.doneCard.classList.remove('hidden');
+    el.reticleBox.classList.add('state-done');
+  }
+
+  function updateGreenDoneText(detail, nextHint) {
+    if (!state.doneState.active) return;
+    if (detail !== undefined) el.doneDetail.textContent = detail;
+    if (nextHint !== undefined) el.doneNext.textContent = nextHint;
+  }
+
+  function clearGreenDone() {
+    if (!state.doneState.active) return;
+    state.doneState.active = false;
+    el.reticleBox.classList.remove('state-done');
+    el.doneCard.classList.add('hidden');
+    updateModeHint();
+  }
+
+  function setAnalyzingUI(active) {
+    if (state.doneState.active && active) return;
+    el.reticleBox.classList.toggle('state-analyzing', Boolean(active));
+    el.analyzingPill.classList.toggle('hidden', !active);
+  }
+
+  // ===== Camera Control (Full HD 1080p + Continuous Autofocus) =====
   async function startCamera() {
     stopCamera();
 
@@ -312,8 +393,8 @@
       showCameraError(
         '無法啟動瀏覽器相機',
         location.protocol !== 'https:' && location.hostname !== 'localhost'
-          ? '手機瀏覽器規定必須透過 HTTPS 網址才能開啟相機。請部署至 GitHub Pages / Netlify，或直接點「從相簿選照片」測試。'
-          : '目前瀏覽器不支援即時相機串流，您仍可使用「從相簿選照片」進行 AI 辨識。'
+          ? '手機瀏覽器規定必須透過 HTTPS 網址才能開啟相機。'
+          : '目前瀏覽器不支援即時相機串流，您仍可使用「選照片」進行 AI 辨識。'
       );
       return;
     }
@@ -322,8 +403,8 @@
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: state.facingMode },
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
         },
         audio: false
       });
@@ -334,8 +415,20 @@
       el.video.srcObject = stream;
       await el.video.play();
 
+      // 嘗試啟用硬體連續自動對焦（讓近拍發票更清晰）
+      try {
+        const track = stream.getVideoTracks()[0];
+        if (track && typeof track.getCapabilities === 'function') {
+          const caps = track.getCapabilities();
+          if (caps.focusMode && caps.focusMode.includes('continuous')) {
+            await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+          }
+        }
+      } catch (_) {}
+
       el.placeholder.classList.add('hidden');
       startQrScanLoop();
+      startMotionAndRealtimeAiLoop();
     } catch (err) {
       const msg =
         err && err.name === 'NotAllowedError'
@@ -346,7 +439,14 @@
   }
 
   function stopCamera() {
-    stopQrScanLoop();
+    if (state.qrTimer) {
+      clearTimeout(state.qrTimer);
+      state.qrTimer = null;
+    }
+    if (state.motionTimer) {
+      clearTimeout(state.motionTimer);
+      state.motionTimer = null;
+    }
     if (state.stream) {
       state.stream.getTracks().forEach((t) => t.stop());
       state.stream = null;
@@ -380,16 +480,60 @@
     }
   }
 
-  // ===== Real-time QR Scan Loop =====
+  // ===== Scene Fingerprint & Motion Stability Engine =====
+  function computeSceneSignature() {
+    const vw = el.video.videoWidth;
+    const vh = el.video.videoHeight;
+    if (!vw || !vh || el.video.readyState < 2) return null;
+
+    // 擷取畫面中央 70% 區域計算 48x48 灰階指紋
+    const sx = Math.round(vw * 0.15);
+    const sy = Math.round(vh * 0.15);
+    const sw = Math.round(vw * 0.7);
+    const sh = Math.round(vh * 0.7);
+
+    motionCtx.drawImage(el.video, sx, sy, sw, sh, 0, 0, 48, 48);
+    const data = motionCtx.getImageData(0, 0, 48, 48).data;
+    const gray = new Uint8Array(48 * 48);
+    let sum = 0;
+
+    for (let i = 0, j = 0; i < data.length; i += 4, j++) {
+      const g = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+      gray[j] = g;
+      sum += g;
+    }
+
+    const mean = sum / gray.length;
+    let varSum = 0;
+    for (let j = 0; j < gray.length; j++) {
+      const d = gray[j] - mean;
+      varSum += d * d;
+    }
+    const stdDev = Math.sqrt(varSum / gray.length);
+    return { gray, stdDev };
+  }
+
+  function sceneDiff(sigA, sigB) {
+    if (!sigA || !sigB) return 999;
+    const a = sigA.gray;
+    const b = sigB.gray;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+      diff += Math.abs(a[i] - b[i]);
+    }
+    return diff / a.length;
+  }
+
+  // ===== Loop 1: High-Speed QR Scanner (~8 fps) =====
   function startQrScanLoop() {
-    stopQrScanLoop();
+    if (state.qrTimer) clearTimeout(state.qrTimer);
     const scanCanvas = document.createElement('canvas');
     const ctx = scanCanvas.getContext('2d', { willReadFrequently: true });
 
     async function tick() {
       if (!state.stream) return;
 
-      if (!state.scanningPaused && state.mode === 'qr' && el.video.readyState >= 2) {
+      if (!state.scanningPaused && el.video.readyState >= 2) {
         try {
           const detectedTexts = await detectQrFromVideo(el.video, scanCanvas, ctx);
           if (detectedTexts.length > 0) {
@@ -398,21 +542,13 @@
         } catch (_) {}
       }
 
-      state.scanTimer = setTimeout(tick, 130);
+      state.qrTimer = setTimeout(tick, 125);
     }
 
-    state.scanTimer = setTimeout(tick, 200);
-  }
-
-  function stopQrScanLoop() {
-    if (state.scanTimer) {
-      clearTimeout(state.scanTimer);
-      state.scanTimer = null;
-    }
+    state.qrTimer = setTimeout(tick, 180);
   }
 
   async function detectQrFromVideo(video, canvas, ctx) {
-    // 1. Native hardware-accelerated BarcodeDetector (Android Chrome / Edge)
     if (state.barcodeDetector) {
       const codes = await state.barcodeDetector.detect(video);
       if (codes && codes.length > 0) {
@@ -421,14 +557,12 @@
       return [];
     }
 
-    // 2. Fallback to jsQR (iOS Safari / Firefox / Desktop)
     if (typeof window.jsQR !== 'function') return [];
-
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     if (!vw || !vh) return [];
 
-    const maxDim = 640;
+    const maxDim = 800;
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const w = Math.round(vw * scale);
     const h = Math.round(vh * scale);
@@ -455,21 +589,25 @@
       if (kind === 'right') rightRaw = raw;
     }
 
-    // 若使用者正處於「補掃右碼」流程
+    if (leftRaw || rightRaw) {
+      state.lastQrSeenAt = Date.now();
+    }
+
+    // 補掃右碼流程
     if (state.awaitingRightQrFor && rightRaw) {
       const merged = parser.mergeRightQr(state.awaitingRightQrFor, rightRaw);
       state.awaitingRightQrFor = null;
       playFeedback('ok');
-      flashReticle();
       showToast('已合併右側 QR 品項明細！', 'success');
       openReviewSheet(merged);
       return;
     }
 
-    // 僅偵測到右碼時暫存 10 秒
     if (rightRaw && !leftRaw) {
       state.cachedRightQr = { raw: rightRaw, at: Date.now() };
-      el.scanHint.textContent = '已暫存右側品項碼，請往左移對準「左側 QR Code」';
+      if (!state.doneState.active) {
+        el.scanHint.textContent = '已讀到右碼品項，請稍微往左對準「左側 QR Code」';
+      }
       return;
     }
 
@@ -478,15 +616,7 @@
     const invoice = parser.parseLeftQr(leftRaw);
     if (!invoice) return;
 
-    // 防重複連觸（3 秒冷卻）
     const now = Date.now();
-    if (invoice.invoiceNumber === state.lastScannedKey && now - state.lastScannedAt < 3000) {
-      return;
-    }
-    state.lastScannedKey = invoice.invoiceNumber;
-    state.lastScannedAt = now;
-
-    // 若同時偵測到右碼或 10 秒內暫存過右碼，立即合併
     let finalInvoice = invoice;
     if (rightRaw) {
       finalInvoice = parser.mergeRightQr(invoice, rightRaw);
@@ -494,42 +624,170 @@
       finalInvoice = parser.mergeRightQr(invoice, state.cachedRightQr.raw);
       state.cachedRightQr = null;
     }
-
     enrichWithVendorCache(finalInvoice);
-    playFeedback('ok');
-    flashReticle();
 
+    // 實時連掃模式：綠框顯示「這張好了！」並背景寫入
     if (state.autoSubmit) {
+      if (state.seenQrNumbers.has(finalInvoice.invoiceNumber)) {
+        // 鏡頭還停在同一張已掃過的電子發票上 -> 維持綠框提示即可，不重複送出
+        if (!state.doneState.active) {
+          const label = `${finalInvoice.sellerName || finalInvoice.invoiceNumber} · $${finalInvoice.totalAmount}`;
+          lockGreenDone('這張好了！', label, '已完成紀錄 · 請移向下一張發票 →', 'qr');
+        } else {
+          state.doneState.lockedAt = now;
+        }
+        return;
+      }
+
+      state.seenQrNumbers.add(finalInvoice.invoiceNumber);
+      state.lastEvaluatedScene = computeSceneSignature();
+      playFeedback('ok');
+
+      const label = `${finalInvoice.sellerName || finalInvoice.invoiceNumber} · $${finalInvoice.totalAmount}`;
+      lockGreenDone('這張好了！', label, '正在同步至 Google Sheet...', 'qr');
       quickSubmitInvoice(finalInvoice);
     } else {
+      playFeedback('ok');
       openReviewSheet(finalInvoice);
     }
   }
 
-  function flashReticle() {
-    el.reticleBox.classList.add('detected');
-    setTimeout(() => el.reticleBox.classList.remove('detected'), 450);
+  // ===== Loop 2: Real-Time AI Stability Auto-Scanner (every 260ms) =====
+  function startMotionAndRealtimeAiLoop() {
+    if (state.motionTimer) clearTimeout(state.motionTimer);
+
+    async function tick() {
+      if (!state.stream) return;
+
+      const now = Date.now();
+      const sig = computeSceneSignature();
+
+      if (sig && !state.scanningPaused) {
+        // 1. 檢查綠框鎖定是否該自動解鎖（鏡頭已移開到下一張發票）
+        if (state.doneState.active) {
+          const elapsed = now - state.doneState.lockedAt;
+          const movedDelta = sceneDiff(sig, state.doneState.sceneSig);
+          const qrGone = now - state.lastQrSeenAt > 700;
+
+          if (elapsed > 1100 && qrGone && movedDelta >= 13.5) {
+            clearGreenDone();
+            state.stableTicks = 0;
+          }
+        } else if (
+          state.mode === 'auto' &&
+          !state.aiInFlight &&
+          state.settings.gasUrl &&
+          state.settings.token &&
+          now - state.lastQrSeenAt > 750 &&
+          now - state.lastAiCompletedAt > 1500
+        ) {
+          // 2. 計算鏡頭是否停穩對準發票/收據（低晃動 + 有文字對比度 + 與上一張場景不同）
+          const motion = state.prevSceneSig ? sceneDiff(sig, state.prevSceneSig) : 99;
+          const diffFromLastEval = sceneDiff(sig, state.lastEvaluatedScene);
+
+          if (motion < 9.5 && sig.stdDev >= 13.5 && diffFromLastEval >= 14.5) {
+            state.stableTicks++;
+          } else {
+            state.stableTicks = 0;
+          }
+
+          // 停穩約 0.8 秒（3 個 tick）且無 QR Code -> 自動觸發實時 AI 辨識！
+          if (state.stableTicks >= 3) {
+            state.stableTicks = 0;
+            triggerRealtimeAiOcr(sig);
+          }
+        }
+
+        state.prevSceneSig = sig;
+      }
+
+      state.motionTimer = setTimeout(tick, 260);
+    }
+
+    state.motionTimer = setTimeout(tick, 400);
+  }
+
+  async function triggerRealtimeAiOcr(triggerSig) {
+    if (state.aiInFlight || state.scanningPaused || state.doneState.active) return;
+    state.aiInFlight = true;
+    setAnalyzingUI(true);
+
+    try {
+      const imageBase64 = resizeVideoToJpegBase64(el.video, 1120, 0.8);
+      const res = await postToGas({
+        action: 'ocr',
+        imageBase64,
+        mimeType: 'image/jpeg',
+        autoSave: Boolean(state.autoSubmit)
+      });
+
+      state.lastAiCompletedAt = Date.now();
+      // 記住目前已評估的場景指紋（避免停在同一畫面重複呼叫 AI）
+      state.lastEvaluatedScene = computeSceneSignature() || triggerSig;
+      setAnalyzingUI(false);
+
+      // 在等待 AI 的期間若 QR 已經先掃出來了，直接略過
+      if (state.doneState.active || state.scanningPaused) {
+        return;
+      }
+
+      if (res.status === 'not_invoice') {
+        el.scanHint.textContent = '對準發票或收據停穩約 1 秒即自動辨識';
+        return;
+      }
+
+      if (state.autoSubmit) {
+        if (res.status === 'ok' && res.data) {
+          const inv = res.data;
+          enrichWithVendorCache(inv);
+          if (inv.invoiceNumber) state.seenQrNumbers.add(inv.invoiceNumber);
+          const rec = buildRecordPayload(inv);
+          pushHistory(rec, 'synced', res.row);
+          playFeedback('ok');
+
+          const titleText = inv.sellerName || inv.invoiceNumber || '收據';
+          const detailText = `${titleText} · $${inv.totalAmount}`;
+          const rowText = res.row
+            ? `已寫入第 ${res.row} 列 · 請移向下一張發票 →`
+            : '已完成寫入 · 請移向下一張發票 →';
+          lockGreenDone('這張好了！', detailText, rowText, 'ai');
+        } else if (res.status === 'duplicate') {
+          const inv = res.data || {};
+          if (inv.invoiceNumber) state.seenQrNumbers.add(inv.invoiceNumber);
+          playFeedback('ok');
+          const detailText = inv.totalAmount ? `$${inv.totalAmount}（第 ${res.row} 列）` : `已存在於第 ${res.row} 列`;
+          lockGreenDone('這張掃過囉！', detailText, '不重複寫入 · 請移向下一張發票 →', 'ai');
+        }
+      } else if (res.status === 'ok' && res.data) {
+        const inv = res.data;
+        enrichWithVendorCache(inv);
+        playFeedback('ok');
+        openReviewSheet(inv);
+      }
+    } catch (_) {
+      setAnalyzingUI(false);
+    } finally {
+      state.aiInFlight = false;
+    }
   }
 
   function enrichWithVendorCache(inv) {
     if (inv.sellerTaxId && state.vendors[inv.sellerTaxId]) {
       const v = state.vendors[inv.sellerTaxId];
       if (!inv.sellerName) inv.sellerName = v.name;
-      if (!inv.category) inv.category = v.category;
+      if (!inv.category || inv.category === '其他') inv.category = v.category;
     }
     if (!inv.category) inv.category = '其他';
   }
 
-  // ===== AI Photo Capture & OCR =====
+  // ===== Manual Shutter & File Upload OCR =====
   async function captureFrameForOcr() {
     if (!state.stream || el.video.readyState < 2) {
-      // Camera unavailable -> open file picker
       el.fileInput.click();
       return;
     }
-
     const base64 = resizeVideoToJpegBase64(el.video, 1280, 0.82);
-    await runOcrRequest(base64, 'image/jpeg');
+    await runManualOcrRequest(base64, 'image/jpeg');
   }
 
   function resizeVideoToJpegBase64(video, maxDim, quality) {
@@ -561,7 +819,6 @@
         const ctx = el.canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, w, h);
 
-        // 先試試看照片裡有沒有電子發票 QR Code（省下 AI 呼叫時間！）
         if (typeof window.jsQR === 'function') {
           const imgData = ctx.getImageData(0, 0, w, h);
           const qr = window.jsQR(imgData.data, w, h);
@@ -570,7 +827,6 @@
             if (parsed) {
               enrichWithVendorCache(parsed);
               playFeedback('ok');
-              showToast('已從照片直接解析電子發票 QR Code！', 'success');
               openReviewSheet(parsed);
               return;
             }
@@ -578,17 +834,16 @@
         }
 
         const base64 = el.canvas.toDataURL('image/jpeg', 0.82);
-        await runOcrRequest(base64, 'image/jpeg');
+        await runManualOcrRequest(base64, 'image/jpeg');
       };
       img.src = reader.result;
     };
     reader.readAsDataURL(file);
   }
 
-  async function runOcrRequest(imageBase64, mimeType) {
-    if (!state.settings.gasUrl) {
-      showToast('請先在設定中填入 Google Apps Script 網址', 'warn');
-      openSettingsSheet();
+  async function runManualOcrRequest(imageBase64, mimeType) {
+    if (!state.settings.token) {
+      openPinSheet('請先輸入 4 碼連線密碼');
       return;
     }
 
@@ -599,7 +854,8 @@
       const res = await postToGas({
         action: 'ocr',
         imageBase64,
-        mimeType
+        mimeType,
+        autoSave: false
       });
 
       setLoading(false);
@@ -625,10 +881,9 @@
         );
         enrichWithVendorCache(inv);
         openReviewSheet(inv);
-      } else if (res.code === 'NO_GEMINI_KEY') {
-        playFeedback('error');
-        showToast('後端尚未設定 GEMINI_API_KEY，改以手動表單開啟', 'warn');
-        openManualEntry();
+      } else if (res.status === 'unauthorized') {
+        state.scanningPaused = false;
+        openPinSheet('密碼錯誤，請重新輸入');
       } else {
         playFeedback('error');
         showToast(res.message || 'AI 辨識失敗，請重拍', 'error');
@@ -652,7 +907,6 @@
       token: state.settings.token || ''
     });
 
-    // 使用 text/plain 避免觸發瀏覽器 CORS OPTIONS preflight（Google Apps Script 不支援 OPTIONS）
     const response = await fetch(state.settings.gasUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -667,7 +921,7 @@
     try {
       return JSON.parse(text);
     } catch (_) {
-      throw new Error('後端回傳格式非 JSON，請確認 Apps Script 已部署為「所有人可存取」');
+      throw new Error('後端回傳格式異常');
     }
   }
 
@@ -688,7 +942,7 @@
           el.connTestResult.className = 'alert-box info';
           el.connTestResult.textContent =
             `連線成功！試算表：「${res.spreadsheetName || 'Google Sheet'}」` +
-            ` ｜ AI 拍照辨識：${res.hasGeminiKey ? '已啟用' : '未設定 GEMINI_API_KEY'}`;
+            ` ｜ AI 實時辨識：${res.hasGeminiKey ? '已啟用' : '未設定'}`;
         }
         return true;
       } else {
@@ -701,7 +955,7 @@
           state.settings.token = '';
           saveSettingsToStorage();
           updateConnectionUI(false);
-          openPinSheet('請重新輸入最新的 4 碼連線密碼');
+          openPinSheet('請輸入 4 碼連線密碼');
         }
         return false;
       }
@@ -719,30 +973,41 @@
   async function quickSubmitInvoice(inv) {
     const recordData = buildRecordPayload(inv);
 
-    if (!state.settings.gasUrl) {
+    if (!state.settings.gasUrl || !state.settings.token) {
       pushHistory(recordData, 'pending');
-      showToast('未設定表格網址，已暫存至待同步清單', 'warn');
+      updateGreenDoneText(`${inv.sellerName || inv.invoiceNumber} · $${recordData.totalAmount}`, '尚未解鎖密碼，已暫存待同步');
+      openPinSheet('請輸入 4 碼密碼以同步剛剛掃描的發票');
       return;
     }
-
-    showToast(`正在寫入 ${recordData.invoiceNumber || '發票'} ($${recordData.totalAmount})...`);
 
     try {
       const res = await postToGas({ action: 'append', data: recordData, force: false });
       if (res.status === 'ok') {
         pushHistory(recordData, 'synced', res.row);
-        showToast(`已寫入第 ${res.row} 列 · $${recordData.totalAmount}`, 'success');
+        updateGreenDoneText(
+          `${inv.sellerName || recordData.invoiceNumber} · $${recordData.totalAmount}`,
+          `已寫入第 ${res.row} 列 · 請移向下一張發票 →`
+        );
       } else if (res.status === 'duplicate') {
-        playFeedback('error');
-        pushHistory(recordData, 'duplicate');
-        showToast(res.message || '此發票已掃描過', 'warn');
+        pushHistory(recordData, 'duplicate', res.existingRow);
+        updateGreenDoneText(
+          `${recordData.invoiceNumber} 已存在`,
+          `位於第 ${res.existingRow} 列 · 請移向下一張發票 →`
+        );
+      } else if (res.status === 'unauthorized') {
+        pushHistory(recordData, 'pending');
+        clearGreenDone();
+        openPinSheet('密碼驗證失效，請重新輸入 4 碼密碼');
       } else {
         pushHistory(recordData, 'pending');
         showToast(res.message || '寫入失敗，已暫存待同步', 'error');
       }
     } catch (_) {
       pushHistory(recordData, 'pending');
-      showToast('網路異常，已暫存至待同步清單', 'warn');
+      updateGreenDoneText(
+        `${recordData.invoiceNumber} · $${recordData.totalAmount}`,
+        '網路異常已暫存本機 · 請移向下一張 →'
+      );
     }
   }
 
@@ -754,7 +1019,6 @@
       return;
     }
 
-    // 記住新商家統編於本機快取
     if (data.sellerTaxId && data.sellerName) {
       state.vendors[data.sellerTaxId] = {
         name: data.sellerName,
@@ -763,10 +1027,10 @@
       saveVendors();
     }
 
-    if (!state.settings.gasUrl) {
+    if (!state.settings.gasUrl || !state.settings.token) {
       pushHistory(data, 'pending');
       closeReviewSheet();
-      showToast('尚未設定表格網址，已先暫存於本機紀錄', 'warn');
+      openPinSheet('已暫存發票！請輸入 4 碼密碼解鎖後同步');
       return;
     }
 
@@ -779,10 +1043,16 @@
       el.submitReviewBtn.disabled = false;
 
       if (res.status === 'ok') {
+        if (data.invoiceNumber) state.seenQrNumbers.add(data.invoiceNumber);
         playFeedback('ok');
         pushHistory(data, 'synced', res.row);
         closeReviewSheet();
-        showToast(`寫入成功！位於試算表第 ${res.row} 列`, 'success');
+        lockGreenDone(
+          '這張好了！',
+          `${data.sellerName || data.invoiceNumber || '發票'} · $${data.totalAmount}`,
+          `已寫入第 ${res.row} 列 · 請移向下一張發票 →`,
+          'ai'
+        );
       } else if (res.status === 'duplicate') {
         playFeedback('error');
         el.duplicateMsg.textContent = res.message || '此發票號碼已存在於試算表中';
@@ -791,7 +1061,7 @@
         playFeedback('error');
         showToast(res.message || '寫入失敗', 'error');
       }
-    } catch (err) {
+    } catch (_) {
       setLoading(false);
       el.submitReviewBtn.disabled = false;
       pushHistory(data, 'pending');
@@ -827,6 +1097,8 @@
   }
 
   function openReviewSheet(inv) {
+    clearGreenDone();
+    setAnalyzingUI(false);
     state.scanningPaused = true;
     state.currentDraft = inv;
 
@@ -853,6 +1125,7 @@
     el.reviewBackdrop.classList.add('hidden');
     state.currentDraft = null;
     state.scanningPaused = false;
+    state.lastEvaluatedScene = computeSceneSignature();
     updateModeHint();
   }
 
@@ -897,7 +1170,7 @@
     state.history.unshift({
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       savedAt: new Date().toLocaleTimeString('zh-TW', { hour12: false }),
-      status, // 'synced' | 'pending' | 'duplicate'
+      status,
       row: row || null,
       data
     });
@@ -961,8 +1234,9 @@
     if (pendings.length === 0) {
       return showToast('沒有待同步的項目', 'success');
     }
-    if (!state.settings.gasUrl) {
-      return showToast('請先設定 Google Apps Script 網址', 'warn');
+    if (!state.settings.gasUrl || !state.settings.token) {
+      el.historyBackdrop.classList.add('hidden');
+      return openPinSheet('請先輸入 4 碼密碼再同步');
     }
 
     setLoading(true, `正在同步 ${pendings.length} 筆待傳發票...`);
@@ -988,8 +1262,9 @@
   }
 
   async function fetchRemoteHistory() {
-    if (!state.settings.gasUrl) {
-      return showToast('請先設定 Google Apps Script 網址', 'warn');
+    if (!state.settings.gasUrl || !state.settings.token) {
+      el.historyBackdrop.classList.add('hidden');
+      return openPinSheet('請先輸入 4 碼密碼');
     }
     setLoading(true, '讀取 Google Sheet 最新紀錄...');
     try {
@@ -1007,7 +1282,7 @@
     }
   }
 
-  // ===== Settings Sheet =====
+  // ===== Settings & PIN Unlock Sheets =====
   function openSettingsSheet() {
     state.scanningPaused = true;
     el.sGasUrl.value = state.settings.gasUrl || '';
@@ -1022,7 +1297,6 @@
     state.scanningPaused = false;
   }
 
-  // ===== PIN Unlock Sheet =====
   function openPinSheet(errMsg) {
     state.scanningPaused = true;
     el.pinInput.value = '';
@@ -1072,10 +1346,17 @@
         playFeedback('ok');
         closePinSheet();
         showToast(`已連線「${res.spreadsheetName || 'Google Sheet'}」！`, 'success');
+
+        // 若先前有未同步的暫存發票，自動背景同步！
+        const hasPending = state.history.some((h) => h.status === 'pending');
+        if (hasPending) {
+          retryPendingItems();
+        }
       } else {
         state.settings.token = '';
         playFeedback('error');
-        el.pinErrorBox.textContent = res.status === 'unauthorized' ? '密碼錯誤，請重新輸入' : (res.message || '連線失敗');
+        el.pinErrorBox.textContent =
+          res.status === 'unauthorized' ? '密碼錯誤，請重新輸入' : res.message || '連線失敗';
         el.pinErrorBox.classList.remove('hidden');
         el.pinInput.select();
       }
@@ -1111,27 +1392,30 @@
   // ===== Mode & Helpers =====
   function setMode(mode) {
     state.mode = mode;
+    el.modeAutoBtn.classList.toggle('active', mode === 'auto');
     el.modeQrBtn.classList.toggle('active', mode === 'qr');
-    el.modeOcrBtn.classList.toggle('active', mode === 'ocr');
-    el.reticleBox.classList.toggle('mode-ocr', mode === 'ocr');
+    el.reticleBox.classList.toggle('mode-qr', mode === 'qr');
+    clearGreenDone();
+    setAnalyzingUI(false);
     updateModeHint();
   }
 
   function updateModeHint() {
     if (state.awaitingRightQrFor) {
       el.scanHint.textContent = '請將鏡頭對準發票「右側 QR Code」補掃品項';
-    } else if (state.mode === 'qr') {
+    } else if (state.mode === 'auto') {
       el.scanHint.textContent = state.autoSubmit
-        ? '⚡ 連續快掃中：對準左側 QR Code 即自動寫入表格'
-        : '將電子發票「左側 QR Code」對準框內（或按下方按鈕拍照 AI 辨識）';
+        ? '對準發票停穩即自動辨識（亮綠框＝完成，移開即可掃下一張）'
+        : '對準發票停穩即自動辨識（確認後寫入表格）';
     } else {
-      el.scanHint.textContent = '將整張發票或收據放入框內，點擊白色按鈕拍照 AI 辨識';
+      el.scanHint.textContent = state.autoSubmit
+        ? '對準電子發票 QR Code 即秒掃寫入（亮綠框＝完成）'
+        : '對準電子發票「左側 QR Code」掃描';
     }
   }
 
   function loadDemoInvoice() {
     closeSettingsSheet();
-    // 財政部規格範例電子發票（統一超商 7-ELEVEN，日期 1151205 = 2026-12-05，總金額 0x73 = 115）
     const sampleLeft =
       'AB12345678115120588420000006e000000730000000022555003ABCDEFGHIJKLMNOPQRSTUVWX:**********:2:2:1:中杯拿鐵咖啡:1:55:御飯糰鮪魚:2:30';
     const parsed = window.EInvoiceParser.parseLeftQr(sampleLeft);
@@ -1188,14 +1472,6 @@
       }
     });
     el.settingsBtn.addEventListener('click', openSettingsSheet);
-
-    // PIN Unlock Sheet
-    el.closePinBtn.addEventListener('click', closePinSheet);
-    el.pinSubmitBtn.addEventListener('click', submitPinUnlock);
-    el.pinForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      submitPinUnlock();
-    });
     el.torchBtn.addEventListener('click', toggleTorch);
 
     el.switchCamBtn.addEventListener('click', () => {
@@ -1203,15 +1479,20 @@
       startCamera();
     });
 
+    el.modeAutoBtn.addEventListener('click', () => setMode('auto'));
     el.modeQrBtn.addEventListener('click', () => setMode('qr'));
-    el.modeOcrBtn.addEventListener('click', () => setMode('ocr'));
 
     el.autoSubmitBtn.addEventListener('click', () => {
       state.autoSubmit = !state.autoSubmit;
       el.autoSubmitBtn.classList.toggle('active', state.autoSubmit);
-      el.autoSubmitLabel.textContent = state.autoSubmit ? '快掃：開' : '快掃：關';
+      el.autoSubmitLabel.textContent = state.autoSubmit ? '連掃：開' : '連掃：關';
+      clearGreenDone();
       updateModeHint();
-      showToast(state.autoSubmit ? '已開啟連續快掃：掃到 QR 即自動寫入' : '已關閉連續快掃：掃描後先確認再寫入');
+      showToast(
+        state.autoSubmit
+          ? '⚡ 實時連掃已開啟：掃到亮綠框即自動寫入表格'
+          : '已切換為手動確認：掃描後可先編輯再寫入'
+      );
     });
 
     el.shutterBtn.addEventListener('click', captureFrameForOcr);
@@ -1232,12 +1513,10 @@
       state.awaitingRightQrFor = state.currentDraft;
       el.reviewBackdrop.classList.add('hidden');
       state.scanningPaused = false;
-      setMode('qr');
       updateModeHint();
       showToast('請將相機對準右側 QR Code 補掃品項');
     });
 
-    // Seller tax ID auto-fill when user edits tax ID manually
     el.fSellerTaxId.addEventListener('input', () => {
       const id = el.fSellerTaxId.value.trim();
       if (id.length === 8 && state.vendors[id] && !el.fSellerName.value.trim()) {
@@ -1258,12 +1537,12 @@
     // Settings Sheet
     el.closeSettingsBtn.addEventListener('click', closeSettingsSheet);
     el.saveSettingsBtn.addEventListener('click', async () => {
-      state.settings.gasUrl = el.sGasUrl.value.trim();
+      state.settings.gasUrl = el.sGasUrl.value.trim() || DEFAULT_GAS_URL;
       state.settings.token = el.sToken.value.trim();
       state.settings.sound = el.sSound.checked;
       saveSettingsToStorage();
       updateConnectionUI();
-      if (state.settings.gasUrl) {
+      if (state.settings.gasUrl && state.settings.token) {
         const ok = await pingGas(false);
         if (ok) {
           showToast('設定已儲存並連線成功！', 'success');
@@ -1276,13 +1555,21 @@
     });
 
     el.testConnBtn.addEventListener('click', () => {
-      state.settings.gasUrl = el.sGasUrl.value.trim();
+      state.settings.gasUrl = el.sGasUrl.value.trim() || DEFAULT_GAS_URL;
       state.settings.token = el.sToken.value.trim();
       saveSettingsToStorage();
       pingGas(false);
     });
     el.demoInvoiceBtn.addEventListener('click', loadDemoInvoice);
     el.manualEntryBtn.addEventListener('click', openManualEntry);
+
+    // PIN Unlock Sheet
+    el.closePinBtn.addEventListener('click', closePinSheet);
+    el.pinSubmitBtn.addEventListener('click', submitPinUnlock);
+    el.pinForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitPinUnlock();
+    });
   }
 
   document.addEventListener('DOMContentLoaded', init);

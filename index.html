@@ -57,25 +57,34 @@
           <span class="corner bl"></span>
           <span class="corner br"></span>
           <div class="scan-laser"></div>
+
+          <div id="analyzingPill" class="analyzing-pill hidden">🤖 AI 實時辨識中...</div>
+
+          <div id="doneCard" class="done-card hidden">
+            <div class="done-check">✓</div>
+            <div id="doneTitle" class="done-title">這張好了！</div>
+            <div id="doneDetail" class="done-detail">$0</div>
+            <div id="doneNext" class="done-next">請移向下一張發票 →</div>
+          </div>
         </div>
-        <div id="scanHint" class="scan-hint">將電子發票「左側 QR Code」對準框內</div>
+        <div id="scanHint" class="scan-hint">對準發票停穩即自動辨識（亮綠框代表完成，可直接掃下一張）</div>
       </div>
 
       <!-- Bottom Controls -->
       <footer class="bottom-dock">
         <div class="mode-switch" role="tablist">
-          <button id="modeQrBtn" class="mode-btn active" type="button">QR 實時掃描</button>
-          <button id="modeOcrBtn" class="mode-btn" type="button">拍照 AI 辨識</button>
+          <button id="modeAutoBtn" class="mode-btn active" type="button">實時全自動 (QR+AI)</button>
+          <button id="modeQrBtn" class="mode-btn" type="button">純 QR 極速</button>
         </div>
 
         <div class="action-row">
-          <button id="autoSubmitBtn" class="side-action" type="button">
+          <button id="autoSubmitBtn" class="side-action active" type="button">
             <span class="circle">⚡</span>
-            <span id="autoSubmitLabel">快掃：關</span>
+            <span id="autoSubmitLabel">連掃：開</span>
           </button>
 
-          <button id="shutterBtn" class="shutter-btn" type="button" aria-label="拍照 AI 辨識">
-            <span class="shutter-inner">AI<br/>拍照</span>
+          <button id="shutterBtn" class="shutter-btn" type="button" aria-label="手動快門辨識">
+            <span class="shutter-inner">手動<br/>快門</span>
           </button>
 
           <button id="uploadBtn" class="side-action" type="button">
@@ -272,7 +281,7 @@
 
   <!-- jsQR fallback for iOS Safari / browsers without native BarcodeDetector -->
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
-  <script src="./js/einvoice-parser.js?v=3"></script>
-  <script src="./js/app.js?v=3"></script>
+  <script src="./js/einvoice-parser.js?v=4"></script>
+  <script src="./js/app.js?v=4"></script>
 </body>
 </html>

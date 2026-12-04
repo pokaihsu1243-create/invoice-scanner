@@ -215,25 +215,53 @@ body {
   justify-content: center;
   pointer-events: none;
   z-index: 10;
-  padding-bottom: 110px;
+  padding: calc(var(--safe-top) + 54px) 12px calc(var(--safe-bottom) + 108px);
 }
 
 .reticle-box {
   position: relative;
-  width: min(68vw, 270px);
-  height: min(68vw, 270px);
+  width: min(92vw, 480px);
+  height: min(66dvh, 620px);
   border-radius: 22px;
-  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.48);
-  transition: width 0.25s ease, height 0.25s ease, border-color 0.2s ease;
+  border: 2px solid rgba(94, 234, 212, 0.42);
+  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.22);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  transition: width 0.22s ease, height 0.22s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
 }
 
-.reticle-box.mode-ocr {
-  width: min(82vw, 330px);
-  height: min(56vh, 420px);
+.reticle-box.mode-qr {
+  width: min(84vw, 380px);
+  height: min(52dvh, 400px);
 }
 
-.reticle-box.detected {
-  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.45), 0 0 28px var(--accent-glow);
+/* AI 實時辨識中（琥珀色呼吸外框） */
+.reticle-box.state-analyzing {
+  border: 3.5px solid #fbbf24;
+  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.24), 0 0 28px rgba(245, 158, 11, 0.55);
+}
+
+.reticle-box.state-analyzing .corner {
+  border-color: #fbbf24;
+}
+
+/* ✅ 掃描完成綠框鎖定（超明顯亮綠框提示這張好了！） */
+.reticle-box.state-done {
+  border: 5px solid #22c55e;
+  background: rgba(22, 163, 74, 0.2);
+  box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.25), 0 0 44px rgba(34, 197, 94, 0.85);
+}
+
+.reticle-box.state-done .corner {
+  border-color: #4ade80;
+  border-width: 5px;
+}
+
+.reticle-box.state-done .scan-laser {
+  display: none;
 }
 
 .corner {
@@ -241,6 +269,7 @@ body {
   width: 28px;
   height: 28px;
   border: 3.5px solid var(--accent);
+  transition: border-color 0.18s ease;
 }
 .corner.tl { top: -2px; left: -2px; border-right: none; border-bottom: none; border-top-left-radius: 18px; }
 .corner.tr { top: -2px; right: -2px; border-left: none; border-bottom: none; border-top-right-radius: 18px; }
@@ -258,8 +287,77 @@ body {
   animation: scanMove 2.1s ease-in-out infinite;
 }
 
-.reticle-box.mode-ocr .scan-laser {
+.analyzing-pill {
+  position: absolute;
+  top: 14px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(120, 53, 15, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  color: #fef3c7;
+  font-size: 12.5px;
+  font-weight: 700;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.analyzing-pill.hidden {
   display: none;
+}
+
+.done-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 16px 18px;
+  border-radius: 18px;
+  background: rgba(6, 78, 59, 0.92);
+  border: 1.5px solid #4ade80;
+  backdrop-filter: blur(8px);
+  text-align: center;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  animation: popIn 0.16s ease-out;
+  max-width: 92%;
+}
+
+.done-card.hidden {
+  display: none;
+}
+
+@keyframes popIn {
+  from { transform: scale(0.88); opacity: 0.3; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+.done-check {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #22c55e;
+  color: #052e16;
+  font-size: 24px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+}
+
+.done-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: #ecfdf5;
+}
+
+.done-detail {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #86efac;
+}
+
+.done-next {
+  font-size: 12px;
+  color: #d1fae5;
+  opacity: 0.92;
+  margin-top: 2px;
 }
 
 @keyframes scanMove {
@@ -268,16 +366,16 @@ body {
 }
 
 .scan-hint {
-  margin-top: 16px;
-  padding: 7px 14px;
+  margin-top: 10px;
+  padding: 6px 13px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.78);
+  background: rgba(15, 23, 42, 0.76);
   border: 1px solid rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(8px);
-  font-size: 13px;
+  font-size: 12.5px;
   color: #e2e8f0;
   text-align: center;
-  max-width: 86vw;
+  max-width: 92vw;
 }
 
 /* ===== Bottom Controls Dock ===== */
@@ -286,12 +384,12 @@ body {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 14px 16px calc(var(--safe-bottom) + 18px);
-  background: linear-gradient(0deg, rgba(2, 6, 23, 0.96) 55%, rgba(2, 6, 23, 0) 100%);
+  padding: 8px 16px calc(var(--safe-bottom) + 10px);
+  background: linear-gradient(0deg, rgba(2, 6, 23, 0.92) 50%, rgba(2, 6, 23, 0) 100%);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
   z-index: 15;
 }
 
@@ -360,11 +458,11 @@ body {
 }
 
 .shutter-btn {
-  width: 70px;
-  height: 70px;
+  width: 56px;
+  height: 56px;
   border-radius: 50%;
-  padding: 5px;
-  border: 3px solid #fff;
+  padding: 4px;
+  border: 2.5px solid #fff;
   background: rgba(255, 255, 255, 0.12);
   cursor: pointer;
   display: grid;
