@@ -1,4 +1,4 @@
-const CACHE_NAME = 'invoice-scanner-v2';
+const CACHE_NAME = 'invoice-scanner-v3';
 const ASSETS = [
   './',
   './index.html',

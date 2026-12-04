@@ -7,6 +7,10 @@
     VENDORS: 'inv_scanner_vendors_v1'
   };
 
+  // 內建 Google Apps Script 連線端點（不含任何密碼或 Gemini API Key，存取仍受後端密碼保護）
+  const DEFAULT_GAS_URL =
+    'https://script.google.com/macros/s/AKfycbwuPiBsaYpPiE5tPsdNoHuUC41AFidWaz3jdGzK_XVVYK5z9n-f_CzVhXXj7Und5_Re/exec';
+
   const CATEGORIES = ['餐飲', '交通', '購物', '日用品', '辦公', '通訊水電', '醫療', '娛樂', '其他'];
 
   const DEFAULT_VENDORS = {
@@ -124,7 +128,15 @@
     demoInvoiceBtn: $('demoInvoiceBtn'),
     manualEntryBtn: $('manualEntryBtn'),
     connTestResult: $('connTestResult'),
-    saveSettingsBtn: $('saveSettingsBtn')
+    saveSettingsBtn: $('saveSettingsBtn'),
+
+    // PIN Unlock Sheet
+    pinBackdrop: $('pinBackdrop'),
+    closePinBtn: $('closePinBtn'),
+    pinForm: $('pinForm'),
+    pinInput: $('pinInput'),
+    pinErrorBox: $('pinErrorBox'),
+    pinSubmitBtn: $('pinSubmitBtn')
   };
 
   // ===== Init =====
@@ -140,8 +152,10 @@
     // Auto-start camera on load
     startCamera();
 
-    // Quietly sync vendor map if GAS URL already set
-    if (state.settings.gasUrl) {
+    // 若尚未輸入密碼，自動跳出 4 碼解鎖畫面；已有密碼則自動背景連線
+    if (state.settings.gasUrl && !state.settings.token) {
+      openPinSheet();
+    } else if (state.settings.gasUrl) {
       pingGas(true);
     }
   }
@@ -201,9 +215,14 @@
   function loadSettings() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-      return Object.assign({ gasUrl: '', token: '', sound: true }, raw ? JSON.parse(raw) : {});
+      const saved = raw ? JSON.parse(raw) : {};
+      return {
+        gasUrl: (saved.gasUrl || DEFAULT_GAS_URL).trim(),
+        token: (saved.token || '').trim(),
+        sound: saved.sound !== undefined ? Boolean(saved.sound) : true
+      };
     } catch (_) {
-      return { gasUrl: '', token: '', sound: true };
+      return { gasUrl: DEFAULT_GAS_URL, token: '', sound: true };
     }
   }
 
@@ -678,6 +697,12 @@
           el.connTestResult.className = 'alert-box warn';
           el.connTestResult.textContent = '連線失敗：' + (res.message || '未知錯誤');
         }
+        if (silent && res.status === 'unauthorized') {
+          state.settings.token = '';
+          saveSettingsToStorage();
+          updateConnectionUI(false);
+          openPinSheet('請重新輸入最新的 4 碼連線密碼');
+        }
         return false;
       }
     } catch (err) {
@@ -997,10 +1022,80 @@
     state.scanningPaused = false;
   }
 
+  // ===== PIN Unlock Sheet =====
+  function openPinSheet(errMsg) {
+    state.scanningPaused = true;
+    el.pinInput.value = '';
+    if (errMsg) {
+      el.pinErrorBox.textContent = errMsg;
+      el.pinErrorBox.classList.remove('hidden');
+    } else {
+      el.pinErrorBox.classList.add('hidden');
+    }
+    el.pinBackdrop.classList.remove('hidden');
+    setTimeout(() => el.pinInput.focus(), 120);
+  }
+
+  function closePinSheet() {
+    el.pinBackdrop.classList.add('hidden');
+    state.scanningPaused = false;
+  }
+
+  async function submitPinUnlock() {
+    const pin = el.pinInput.value.trim();
+    if (!pin) {
+      el.pinErrorBox.textContent = '請輸入密碼';
+      el.pinErrorBox.classList.remove('hidden');
+      el.pinInput.focus();
+      return;
+    }
+
+    el.pinErrorBox.classList.add('hidden');
+    el.pinSubmitBtn.disabled = true;
+    setLoading(true, '驗證密碼並連線 Google Sheet...');
+
+    try {
+      state.settings.gasUrl = state.settings.gasUrl || DEFAULT_GAS_URL;
+      state.settings.token = pin;
+      const res = await postToGas({ action: 'ping' });
+      setLoading(false);
+      el.pinSubmitBtn.disabled = false;
+
+      if (res.status === 'ok') {
+        saveSettingsToStorage();
+        state.hasGeminiKey = Boolean(res.hasGeminiKey);
+        if (res.vendors && typeof res.vendors === 'object') {
+          state.vendors = Object.assign({}, DEFAULT_VENDORS, res.vendors);
+          saveVendors();
+        }
+        updateConnectionUI(true, res.spreadsheetName);
+        playFeedback('ok');
+        closePinSheet();
+        showToast(`已連線「${res.spreadsheetName || 'Google Sheet'}」！`, 'success');
+      } else {
+        state.settings.token = '';
+        playFeedback('error');
+        el.pinErrorBox.textContent = res.status === 'unauthorized' ? '密碼錯誤，請重新輸入' : (res.message || '連線失敗');
+        el.pinErrorBox.classList.remove('hidden');
+        el.pinInput.select();
+      }
+    } catch (err) {
+      setLoading(false);
+      el.pinSubmitBtn.disabled = false;
+      state.settings.token = '';
+      playFeedback('error');
+      el.pinErrorBox.textContent = '無法連線：' + err.message;
+      el.pinErrorBox.classList.remove('hidden');
+    }
+  }
+
   function updateConnectionUI(connected, sheetName) {
     if (!state.settings.gasUrl) {
       el.connDot.classList.remove('connected');
       el.connLabel.textContent = '點擊設定 Google Sheet';
+    } else if (!state.settings.token) {
+      el.connDot.classList.remove('connected');
+      el.connLabel.textContent = '點擊輸入 4 碼密碼解鎖';
     } else if (connected === true) {
       el.connDot.classList.add('connected');
       el.connLabel.textContent = sheetName ? `已連結：${sheetName.slice(0, 10)}` : 'Google Sheet 已連線';
@@ -1009,7 +1104,7 @@
       el.connLabel.textContent = '連線異常（點此檢查）';
     } else {
       el.connDot.classList.add('connected');
-      el.connLabel.textContent = '已設定 Google Sheet';
+      el.connLabel.textContent = 'Google Sheet 連線中...';
     }
   }
 
@@ -1085,8 +1180,22 @@
     el.fallbackUploadBtn.addEventListener('click', () => el.fileInput.click());
     el.fallbackDemoBtn.addEventListener('click', loadDemoInvoice);
 
-    el.openSettingsPill.addEventListener('click', openSettingsSheet);
+    el.openSettingsPill.addEventListener('click', () => {
+      if (state.settings.gasUrl && !state.settings.token) {
+        openPinSheet();
+      } else {
+        openSettingsSheet();
+      }
+    });
     el.settingsBtn.addEventListener('click', openSettingsSheet);
+
+    // PIN Unlock Sheet
+    el.closePinBtn.addEventListener('click', closePinSheet);
+    el.pinSubmitBtn.addEventListener('click', submitPinUnlock);
+    el.pinForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitPinUnlock();
+    });
     el.torchBtn.addEventListener('click', toggleTorch);
 
     el.switchCamBtn.addEventListener('click', () => {

@@ -245,9 +245,34 @@
     </section>
   </div>
 
+  <!-- First-Time PIN Unlock Sheet -->
+  <div id="pinBackdrop" class="sheet-backdrop hidden">
+    <section class="sheet" aria-label="輸入連線密碼">
+      <div class="sheet-header">
+        <div class="sheet-title-group">
+          <h3>🔒 輸入連線密碼</h3>
+        </div>
+        <button id="closePinBtn" class="close-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+      <form id="pinForm" class="sheet-body">
+        <div class="settings-note">
+          已內建您的 Google Sheet 連線！首次使用請輸入 <strong>4 碼密碼</strong>，驗證成功後手機會永久記住，以後打開即自動連線。
+        </div>
+        <div class="field">
+          <label for="pinInput">連線密碼</label>
+          <input id="pinInput" class="pin-input" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="20" placeholder="••••" required />
+        </div>
+        <div id="pinErrorBox" class="alert-box warn hidden"></div>
+      </form>
+      <div class="sheet-footer">
+        <button id="pinSubmitBtn" class="btn btn-primary" type="button">解鎖並連線 Google Sheet</button>
+      </div>
+    </section>
+  </div>
+
   <!-- jsQR fallback for iOS Safari / browsers without native BarcodeDetector -->
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
-  <script src="./js/einvoice-parser.js?v=2"></script>
-  <script src="./js/app.js?v=2"></script>
+  <script src="./js/einvoice-parser.js?v=3"></script>
+  <script src="./js/app.js?v=3"></script>
 </body>
 </html>
