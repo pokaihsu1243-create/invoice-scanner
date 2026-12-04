@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>發票即時掃描記帳</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Camera Stage -->
+    <main class="camera-stage">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="captureCanvas"></canvas>
+
+      <!-- Fallback when camera not active -->
+      <div id="cameraPlaceholder" class="camera-placeholder">
+        <div class="icon-circle">📷</div>
+        <h2 id="placeholderTitle">準備開啟手機相機</h2>
+        <p id="placeholderDesc">允許相機權限即可實時掃描電子發票 QR Code，或直接拍照讓 AI 辨識傳統發票與收據。</p>
+        <div class="placeholder-actions">
+          <button id="startCameraBtn" class="btn btn-primary" type="button">開啟相機掃描</button>
+          <button id="fallbackUploadBtn" class="btn btn-secondary" type="button">從相簿選照片</button>
+          <button id="fallbackDemoBtn" class="btn btn-secondary" type="button">測試範例發票</button>
+        </div>
+      </div>
+
+      <!-- Top Bar -->
+      <header class="top-bar">
+        <button id="openSettingsPill" class="brand-pill" type="button">
+          <span id="connDot" class="status-dot"></span>
+          <span id="connLabel">尚未連結表格</span>
+        </button>
+
+        <div class="top-actions">
+          <button id="torchBtn" class="icon-btn" type="button" title="手電筒" aria-label="手電筒">🔦</button>
+          <button id="switchCamBtn" class="icon-btn" type="button" title="切換鏡頭" aria-label="切換鏡頭">🔄</button>
+          <button id="historyBtn" class="icon-btn" type="button" title="掃描紀錄" aria-label="掃描紀錄">
+            📋
+            <span id="pendingBadge" class="badge-count hidden">0</span>
+          </button>
+          <button id="settingsBtn" class="icon-btn" type="button" title="設定" aria-label="設定">⚙️</button>
+        </div>
+      </header>
+
+      <!-- Reticle Overlay -->
+      <div class="reticle-layer">
+        <div id="reticleBox" class="reticle-box">
+          <span class="corner tl"></span>
+          <span class="corner tr"></span>
+          <span class="corner bl"></span>
+          <span class="corner br"></span>
+          <div class="scan-laser"></div>
+        </div>
+        <div id="scanHint" class="scan-hint">將電子發票「左側 QR Code」對準框內</div>
+      </div>
+
+      <!-- Bottom Controls -->
+      <footer class="bottom-dock">
+        <div class="mode-switch" role="tablist">
+          <button id="modeQrBtn" class="mode-btn active" type="button">QR 實時掃描</button>
+          <button id="modeOcrBtn" class="mode-btn" type="button">拍照 AI 辨識</button>
+        </div>
+
+        <div class="action-row">
+          <button id="autoSubmitBtn" class="side-action" type="button">
+            <span class="circle">⚡</span>
+            <span id="autoSubmitLabel">快掃：關</span>
+          </button>
+
+          <button id="shutterBtn" class="shutter-btn" type="button" aria-label="拍照 AI 辨識">
+            <span class="shutter-inner">AI<br/>拍照</span>
+          </button>
+
+          <button id="uploadBtn" class="side-action" type="button">
+            <span class="circle">🖼️</span>
+            <span>選照片/手動</span>
+          </button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Hidden File Input for Gallery / Native Camera Fallback -->
+  <input id="fileInput" type="file" accept="image/*" style="display:none" />
+
+  <!-- Toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Loading Overlay -->
+  <div id="loadingOverlay" class="loading-overlay hidden">
+    <div class="spinner"></div>
+    <div id="loadingText">處理中...</div>
+  </div>
+
+  <!-- Review & Edit Bottom Sheet -->
+  <div id="reviewBackdrop" class="sheet-backdrop hidden">
+    <section class="sheet" aria-label="確認發票資訊">
+      <div class="sheet-header">
+        <div class="sheet-title-group">
+          <h3>確認發票資訊</h3>
+          <span id="reviewSourceTag" class="source-tag">電子發票 QR</span>
+        </div>
+        <button id="closeReviewBtn" class="close-btn" type="button" aria-label="關閉">✕</button>
+      </div>
+
+      <form id="reviewForm" class="sheet-body">
+        <div id="rightQrBanner" class="alert-box info hidden">
+          <span>此發票有更多品項在右側 QR，可補掃或直接送出。</span>
+          <button id="scanRightQrBtn" class="btn btn-secondary btn-sm" type="button">補掃右碼</button>
+        </div>
+
+        <div id="duplicateBanner" class="alert-box warn hidden">
+          <span id="duplicateMsg">此發票號碼已存在於試算表中</span>
+          <button id="forceSaveBtn" class="btn btn-danger btn-sm" type="button">仍要寫入</button>
+        </div>
+
+        <div class="amount-banner">
+          <div>
+            <label for="fTotalAmount">含稅總金額 (TWD)</label>
+          </div>
+          <div class="amount-input-wrap">
+            <span>$</span>
+            <input id="fTotalAmount" type="number" inputmode="decimal" step="1" placeholder="0" required />
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="fDate">發票日期</label>
+            <input id="fDate" type="date" />
+          </div>
+          <div class="field">
+            <label for="fInvoiceNumber">發票號碼</label>
+            <input id="fInvoiceNumber" type="text" placeholder="AB-12345678" />
+          </div>
+          <div class="field full">
+            <label for="fSellerName">商家名稱（填入新統編名稱後會自動記憶）</label>
+            <input id="fSellerName" type="text" placeholder="例如：統一超商、全聯、餐廳名稱" />
+          </div>
+          <div class="field">
+            <label for="fSellerTaxId">賣方統編</label>
+            <input id="fSellerTaxId" type="text" inputmode="numeric" maxlength="8" placeholder="8 碼統編" />
+          </div>
+          <div class="field">
+            <label for="fBuyerTaxId">買方統編（報帳用）</label>
+            <input id="fBuyerTaxId" type="text" inputmode="numeric" maxlength="8" placeholder="選填" />
+          </div>
+          <div class="field full">
+            <label>消費分類</label>
+            <div id="categoryChips" class="chips"></div>
+          </div>
+          <div class="field full">
+            <label for="fItemsText">品項明細</label>
+            <textarea id="fItemsText" placeholder="例如：美式咖啡 x1 ($45)；茶葉蛋 x2 ($26)"></textarea>
+          </div>
+          <div class="field">
+            <label for="fSalesAmount">未稅金額</label>
+            <input id="fSalesAmount" type="number" inputmode="decimal" placeholder="選填" />
+          </div>
+          <div class="field">
+            <label for="fRandomCode">隨機碼</label>
+            <input id="fRandomCode" type="text" maxlength="4" placeholder="4 碼" />
+          </div>
+          <div class="field full">
+            <label for="fNotes">備註</label>
+            <input id="fNotes" type="text" placeholder="例如：公司聚餐、差旅報帳" />
+          </div>
+        </div>
+      </form>
+
+      <div class="sheet-footer">
+        <button id="cancelReviewBtn" class="btn btn-secondary" type="button">重掃</button>
+        <button id="submitReviewBtn" class="btn btn-primary" type="button">寫入 Google Sheet</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- History Sheet -->
+  <div id="historyBackdrop" class="sheet-backdrop hidden">
+    <section class="sheet" aria-label="掃描紀錄">
+      <div class="sheet-header">
+        <div class="sheet-title-group">
+          <h3>掃描紀錄</h3>
+        </div>
+        <button id="closeHistoryBtn" class="close-btn" type="button">✕</button>
+      </div>
+      <div id="historyBody" class="sheet-body"></div>
+      <div class="sheet-footer">
+        <button id="retryPendingBtn" class="btn btn-secondary" type="button">同步待傳項目</button>
+        <button id="fetchRemoteBtn" class="btn btn-primary" type="button">讀取雲端最新紀錄</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Settings Sheet -->
+  <div id="settingsBackdrop" class="sheet-backdrop hidden">
+    <section class="sheet" aria-label="設定">
+      <div class="sheet-header">
+        <div class="sheet-title-group">
+          <h3>Google Sheet 串接設定</h3>
+        </div>
+        <button id="closeSettingsBtn" class="close-btn" type="button">✕</button>
+      </div>
+
+      <div class="sheet-body">
+        <div class="settings-note">
+          請將部署好的 <strong>Google Apps Script 網頁應用程式網址</strong>（結尾為 <code>/exec</code>）貼入下方。
+          若要在紙本發票使用「拍照 AI 辨識」，請在 Apps Script 的指令碼屬性加入 <code>GEMINI_API_KEY</code>。
+        </div>
+
+        <div class="field">
+          <label for="sGasUrl">Google Apps Script 網址 (Web App URL)</label>
+          <input id="sGasUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec" />
+        </div>
+
+        <div class="field">
+          <label for="sToken">存取密鑰 Token（若後端未設定可留空）</label>
+          <input id="sToken" type="password" placeholder="選填" />
+        </div>
+
+        <div class="settings-row">
+          <span>掃描成功提示音</span>
+          <input id="sSound" type="checkbox" checked />
+        </div>
+
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="testConnBtn" class="btn btn-secondary btn-sm" type="button">測試連線並同步統編表</button>
+          <button id="demoInvoiceBtn" class="btn btn-secondary btn-sm" type="button">載入範例發票測試</button>
+          <button id="manualEntryBtn" class="btn btn-secondary btn-sm" type="button">手動新增一筆</button>
+        </div>
+
+        <div id="connTestResult" class="alert-box info hidden"></div>
+      </div>
+
+      <div class="sheet-footer">
+        <button id="saveSettingsBtn" class="btn btn-primary" type="button">儲存設定</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- jsQR fallback for iOS Safari / browsers without native BarcodeDetector -->
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+  <script src="./js/einvoice-parser.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

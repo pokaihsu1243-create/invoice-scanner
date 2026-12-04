@@ -1,0 +1,18 @@
+{
+  "name": "發票即時掃描記帳",
+  "short_name": "發票掃描",
+  "description": "手機相機實時掃描台灣電子發票 QR Code 與 AI 拍照辨識收據，一鍵寫入 Google Sheet",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
